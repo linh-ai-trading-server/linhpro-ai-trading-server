@@ -448,7 +448,9 @@ def install(app, send):
     def telegram_risk():
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),secret): return jsonify(error='unauthorized'),403
         d=request.get_json() or {}
-        if d.get('callback_query'): return callback_v1343(d['callback_query'])
+        if d.get('callback_query'):
+            try: return callback_v1343(d['callback_query'])
+            except Exception: return jsonify(error='callback processing failed'),503
         m=d.get('message') or {}
         if str(m.get('chat',{}).get('id'))!=chat or str(m.get('from',{}).get('id')) not in users: return jsonify(ok=True)
         a=m.get('text','').split()
@@ -464,6 +466,7 @@ def install(app, send):
                     if len(a) not in (7,8): raise ValueError('/open ID SYMBOL BUY|SELL ENTRY SL LOT [USD_PER_POINT_PER_LOT]')
                     _,i,s,side,e,sl,q,*extra=a; s=normalize_symbol(s); side=side.upper(); e,sl,q=map(num,(e,sl,q)); k=num(extra[0] if extra else CONTRACT_SIZE.get(s,0))
                     if not all(re.fullmatch(r'[A-Za-z0-9_-]{1,32}',v) for v in (i,s)) or side not in ('BUY','SELL') or (e-sl)*(1 if side=='BUY' else -1)<=0: raise ValueError('ID/mã/chiều/SL không hợp lệ')
+                    if re.fullmatch(r'P[a-f0-9]{32}',i): raise ValueError('ID dành riêng cho Position Engine')
                     c.execute('INSERT INTO risk_positions VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false)',(i,s,side,e,sl,q,k,sl))
                 elif cmd in ('/sl','/reduce','/close'):
                     if len(a)!=(2 if cmd=='/close' else 3): raise ValueError('Sai cú pháp')
@@ -650,6 +653,9 @@ with db() as c:
         created timestamptz DEFAULT now())''')
 
 # V3.13.4.5.1: isolated confirmation ledger, no portfolio integration yet.
+def portfolio_enabled():
+    return position_enabled() and os.getenv('PORTFOLIO_INTEGRATION_ENABLED','0') == '1'
+
 def position_enabled():
     return os.getenv('POSITION_CONFIRM_ENABLED','0') == '1'
 
@@ -668,7 +674,28 @@ def health_v13451():
     with db() as c:
         c.execute('SELECT is_test,count(*) AS n FROM positions_v13451 GROUP BY is_test')
         counts={('test' if r['is_test'] else 'live'):r['n'] for r in c.fetchall()}
-    return jsonify(version='3.13.4.5.1',enabled=position_enabled(),counts=counts,portfolio_integration=False)
+    return jsonify(version='3.13.4.5.1',enabled=position_enabled(),counts=counts,portfolio_integration=portfolio_enabled())
+
+@app.get('/health/v134521')
+def health_v134521():
+    with db() as c:
+        c.execute("SELECT count(*) AS n FROM positions_v13451 p JOIN risk_positions r ON r.id=p.position_id WHERE NOT p.is_test")
+        linked=c.fetchone()['n']
+        c.execute("SELECT count(*) AS n FROM positions_v13451 p JOIN risk_positions r ON r.id=p.position_id WHERE p.is_test")
+        test_linked=c.fetchone()['n']
+    return jsonify(version='3.13.4.5.2.1',enabled=portfolio_enabled(),linked_live=linked,linked_test=test_linked)
+
+def portfolio_add_confirmed(c, pid, d, lot, k, test):
+    if test or not portfolio_enabled(): return None
+    c.execute('SELECT pg_advisory_xact_lock(37001)')
+    c.execute("INSERT INTO risk_positions (id,symbol,side,entry,sl,qty,multiplier,initial_sl,closed) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false)",
+              (pid,normalize_symbol(d['symbol']),d['direction'],float(d['entry']),float(d['sl']),float(lot),float(k),float(d['sl'])))
+    c.execute("SELECT COALESCE(SUM(GREATEST(0,(entry-sl)*CASE WHEN side='BUY' THEN 1 ELSE -1 END)*qty*multiplier),0) AS total FROM risk_positions WHERE NOT closed")
+    total=float(c.fetchone()['total'])
+    limit=float(os.getenv('PORTFOLIO_RISK_LIMIT','300'))
+    if not math.isfinite(limit) or limit<=0: raise ValueError('Invalid portfolio limit')
+    status='CHẠM NGƯỠNG' if math.isclose(total,limit,rel_tol=1e-9,abs_tol=1e-8) else 'VƯỢT NGƯỠNG' if total>limit else 'DƯỚI NGƯỠNG'
+    return f'Portfolio Risk: ${total:.2f} / ${limit:.2f} | {status}. Không chặn tín hiệu.'
 
 def tg1343(method, payload):
     try:
@@ -810,10 +837,12 @@ def callback_v1343(q):
                                 (signal_id,position_id,symbol,broker,side,entry,sl,lot,risk_usd,multiplier,is_test,confirmed_by)
                                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                                 (p['signal_id'],pid,normalize_symbol(d['symbol']),broker,d['direction'],Decimal(str(d['entry'])),Decimal(str(d['sl'])),lot,risk,k,test,uid))
+                            portfolio_note=portfolio_add_confirmed(c,pid,d,lot,k,test)
                             receipt=(f"✅ {'TEST – ' if test else ''}ĐÃ GHI NHẬN VỊ THẾ DỰ KIẾN\nID: {pid}\n"
                                      f"{broker} {d['direction']} | Entry: {d['entry']} | SL: {d['sl']}\n"
                                      f"Lot: {lot:.2f} | Risk tại SL: ${risk:.2f}\n"
-                                     "Chưa đối soát MT5; chưa cộng Portfolio Risk; chưa gồm phí/trượt giá.")
+                                     "Chưa đối soát MT5; chưa gồm phí/trượt giá.\n"
+                                     +(portfolio_note or ("TEST: không cộng Portfolio Risk." if test else "Chưa cộng Portfolio Risk.")))
                 if allowed:
                     c.execute('UPDATE confirmations_v1343 SET status=%s,confirmed_by=%s,updated=now() WHERE token=%s',(state,uid,token))
                     answer='Đã ghi nhận vị thế dự kiến' if receipt else ('Đã xác nhận theo dõi' if action=='y' else 'Đã bỏ qua')
