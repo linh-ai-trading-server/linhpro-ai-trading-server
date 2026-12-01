@@ -447,7 +447,9 @@ def install(app, send):
     @app.post('/telegram_risk')
     def telegram_risk():
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),secret): return jsonify(error='unauthorized'),403
-        d=request.get_json() or {}; m=d.get('message') or {}
+        d=request.get_json() or {}
+        if d.get('callback_query'): return callback_v1343(d['callback_query'])
+        m=d.get('message') or {}
         if str(m.get('chat',{}).get('id'))!=chat or str(m.get('from',{}).get('id')) not in users: return jsonify(ok=True)
         a=m.get('text','').split()
         if not a: return jsonify(ok=True)
@@ -631,6 +633,121 @@ def webhook_v1342(secret):
         return jsonify(status='accepted',event=d['event'],event_id=d['event_id'],mode='receive_only')
     except (ValueError,TypeError,KeyError,ArithmeticError): return jsonify(error='invalid event'),400
     except Exception: return jsonify(error='processing failed'),503
+
+# V3.13.4.3: opt-in Telegram confirmation; legacy receiver stays receive-only.
+import uuid
+
+def v1343_enabled():
+    return os.getenv('V1343_ENABLED','0') == '1' and bool(os.getenv('SYNC_WEBHOOK_SECRET') and os.getenv('TELEGRAM_WEBHOOK_SECRET') and os.getenv('RISK_ADMIN_IDS'))
+
+with db() as c:
+    c.execute('''CREATE TABLE IF NOT EXISTS confirmations_v1343 (
+        signal_id text PRIMARY KEY, token text UNIQUE NOT NULL, payload jsonb NOT NULL,
+        status text NOT NULL DEFAULT 'PENDING', ended boolean NOT NULL DEFAULT false,
+        confirmed_by text, updated timestamptz DEFAULT now())''')
+    c.execute('''CREATE TABLE IF NOT EXISTS events_v1343 (
+        event_id text PRIMARY KEY, payload jsonb NOT NULL, delivery text NOT NULL,
+        created timestamptz DEFAULT now())''')
+
+def tg1343(method, payload):
+    try:
+        r=requests.post(f'https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}',json=payload,timeout=8)
+        return r.ok and r.json().get('ok') is True
+    except Exception:
+        return False
+
+def v1343_title(d):
+    label={1:'M15 đồng pha H1',2:'H1 đồng pha H1',3:'M15 ngược pha H1'}[d['type']]
+    return f"{normalize_symbol(d['symbol'])} {d['direction']} – TYPE {d['type']} – {label}"
+
+def v1343_lot(d):
+    # Only explicitly verified broker configuration, never legacy assumptions.
+    try:
+        cfg=json.loads(os.getenv('V1343_LOT_CONFIG','{}'))[normalize_symbol(d['symbol'])]
+        k,step,cap=[Decimal(str(cfg[x])) for x in ('usd_per_point','step','max_lot')]
+        if any(not x.is_finite() or x<=0 for x in (k,step,cap)): raise ValueError()
+        dist=Decimal(str(d['risk_distance']))
+        lot=(min(Decimal(str(d['risk_usd']))/(dist*k),cap)/step).to_integral_value(rounding=ROUND_DOWN)*step
+        return f'{lot:g} lot | Risk ước tính: ${lot*dist*k:.2f}' if lot>0 else 'Không đủ lot tối thiểu'
+    except (ValueError,KeyError,TypeError,ArithmeticError):
+        return 'Chưa cấu hình thông số broker; nhập lot thủ công.'
+
+@app.get('/health/v1343')
+def health_v1343():
+    with db() as c:
+        c.execute('SELECT status,count(*) AS n FROM confirmations_v1343 GROUP BY status')
+        states={r['status']:r['n'] for r in c.fetchall()}
+        c.execute('SELECT delivery,count(*) AS n FROM events_v1343 GROUP BY delivery')
+        deliveries={r['delivery']:r['n'] for r in c.fetchall()}
+    return jsonify(version='3.13.4.3',enabled=v1343_enabled(),states=states,deliveries=deliveries,symbols=sorted(V134_SYMBOLS))
+
+@app.post('/webhook_v1343/<secret>')
+def webhook_v1343(secret):
+    expected=os.getenv('SYNC_WEBHOOK_SECRET','')
+    if not expected or not hmac.compare_digest(secret,expected): return jsonify(error='unauthorized'),403
+    if not v1343_enabled(): return jsonify(error='disabled'),503
+    if request.content_length is None or request.content_length>16384: return jsonify(error='invalid payload size'),413
+    try:
+        d=validate_v134(request.get_json(silent=True))
+        sid=d['signal_id']; eid=d['event_id']; event=d['event']; message=None; keyboard=None
+        with db() as c:
+            c.execute('SELECT pg_advisory_xact_lock(371343)')
+            c.execute('SELECT payload,delivery FROM events_v1343 WHERE event_id=%s',(eid,))
+            old=c.fetchone()
+            if old:
+                if old['payload']!=d: return jsonify(error='event conflict'),409
+                return jsonify(status='duplicate',delivery=old['delivery'])
+            c.execute('SELECT * FROM confirmations_v1343 WHERE signal_id=%s FOR UPDATE',(sid,)); p=c.fetchone()
+            delivery='suppressed'
+            if event=='ENTRY_SIGNAL':
+                if p: return jsonify(error='entry already exists'),409
+                token=uuid.uuid4().hex
+                c.execute('INSERT INTO confirmations_v1343(signal_id,token,payload) VALUES (%s,%s,%s::jsonb)',(sid,token,json.dumps(d)))
+                message=f"🔔 {v1343_title(d)}\nEntry: {d['entry']} | SL: {d['sl']}\nRisk mục tiêu: ${d['risk_usd']}\n{v1343_lot(d)}\nChờ xác nhận; chưa đối soát broker.\nID: {token[:12]}"
+                keyboard={'inline_keyboard':[[{'text':'ĐÃ VÀO LỆNH','callback_data':'v43:y:'+token},{'text':'BỎ QUA','callback_data':'v43:n:'+token}]]}
+            elif not p:
+                return jsonify(error='unknown signal_id'),409
+            else:
+                if any(p['payload'][k]!=d[k] for k in ('entry','sl','risk_usd','risk_distance','symbol','direction','type')): return jsonify(error='entry mismatch'),409
+                if p['ended']: return jsonify(error='tracking ended'),409
+                if event.startswith('TRACKING_ENDED'):
+                    c.execute('UPDATE confirmations_v1343 SET ended=true,updated=now() WHERE signal_id=%s',(sid,))
+                if p['status']=='CONFIRMED':
+                    rr=(d['current_price']-d['entry'])*(1 if d['direction']=='BUY' else -1)/d['risk_distance']
+                    message=f"⚠️ {v1343_title(d)}\n{event} #{d['warning_number']} | Score {d['score']}/100\nGiá: {d['current_price']} | R dự kiến: {rr:+.2f}\nH1: {d['h1_age']} nến\nKhông tự đóng lệnh."
+                    if event.startswith('TRACKING_ENDED'): message+='\nĐã kết thúc theo dõi Pine, không đồng nghĩa đóng lệnh.'
+            if message: delivery='sending'
+            c.execute('INSERT INTO events_v1343(event_id,payload,delivery) VALUES (%s,%s::jsonb,%s)',(eid,json.dumps(d),delivery))
+        if message:
+            payload={'chat_id':CHAT_ID,'text':message}
+            if keyboard: payload['reply_markup']=keyboard
+            delivery='sent' if tg1343('sendMessage',payload) else 'delivery_uncertain'
+            with db() as c: c.execute('UPDATE events_v1343 SET delivery=%s WHERE event_id=%s',(delivery,eid))
+        return jsonify(status='accepted',delivery=delivery,event_id=eid)
+    except (ValueError,TypeError,KeyError,ArithmeticError): return jsonify(error='invalid event'),400
+    except Exception: return jsonify(error='processing failed'),503
+
+def callback_v1343(q):
+    answer='Không có quyền hoặc chức năng chưa bật.'
+    m=q.get('message') or {}; uid=str((q.get('from') or {}).get('id'))
+    users={x.strip() for x in os.getenv('RISK_ADMIN_IDS','').split(',') if x.strip()}
+    match=re.fullmatch(r'v43:([yn]):([a-f0-9]{32})',q.get('data',''))
+    if v1343_enabled() and uid in users and str(m.get('chat',{}).get('id'))==str(CHAT_ID) and match:
+        action,token=match.groups(); state='CONFIRMED' if action=='y' else 'SKIPPED'
+        with db() as c:
+            c.execute('SELECT pg_advisory_xact_lock(371343)')
+            c.execute('SELECT * FROM confirmations_v1343 WHERE token=%s FOR UPDATE',(token,)); p=c.fetchone()
+            if not p: answer='Không tìm thấy tín hiệu.'
+            elif p['status']!='PENDING': answer='Đã xử lý: '+p['status']
+            elif p['ended']: answer='Đã kết thúc theo dõi.'
+            else:
+                c.execute('UPDATE confirmations_v1343 SET status=%s,confirmed_by=%s,updated=now() WHERE token=%s',(state,uid,token))
+                answer='Đã xác nhận theo dõi' if action=='y' else 'Đã bỏ qua'
+        if p and (p['status']!='PENDING' or not p['ended']):
+            tg1343('editMessageReplyMarkup',{'chat_id':CHAT_ID,'message_id':m['message_id'],'reply_markup':{'inline_keyboard':[]}})
+    tg1343('answerCallbackQuery',{'callback_query_id':q['id'],'text':answer})
+    return jsonify(ok=True)
+
 
 if __name__ == '__main__':
     # Render cần đọc PORT từ biến môi trường
