@@ -649,6 +649,27 @@ with db() as c:
         event_id text PRIMARY KEY, payload jsonb NOT NULL, delivery text NOT NULL,
         created timestamptz DEFAULT now())''')
 
+# V3.13.4.5.1: isolated confirmation ledger, no portfolio integration yet.
+def position_enabled():
+    return os.getenv('POSITION_CONFIRM_ENABLED','0') == '1'
+
+with db() as c:
+    c.execute("ALTER TABLE confirmations_v1343 ADD COLUMN IF NOT EXISTS position_eligible boolean NOT NULL DEFAULT false")
+    c.execute("""CREATE TABLE IF NOT EXISTS positions_v13451 (
+        signal_id text PRIMARY KEY REFERENCES confirmations_v1343(signal_id),
+        position_id text UNIQUE NOT NULL, symbol text NOT NULL, broker text NOT NULL,
+        side text NOT NULL, entry numeric NOT NULL, sl numeric NOT NULL,
+        lot numeric NOT NULL, risk_usd numeric NOT NULL, multiplier numeric NOT NULL,
+        is_test boolean NOT NULL, confirmed_by text NOT NULL,
+        created timestamptz NOT NULL DEFAULT now())""")
+
+@app.get('/health/v13451')
+def health_v13451():
+    with db() as c:
+        c.execute('SELECT is_test,count(*) AS n FROM positions_v13451 GROUP BY is_test')
+        counts={('test' if r['is_test'] else 'live'):r['n'] for r in c.fetchall()}
+    return jsonify(version='3.13.4.5.1',enabled=position_enabled(),counts=counts,portfolio_integration=False)
+
 def tg1343(method, payload):
     try:
         r=requests.post(f'https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}',json=payload,timeout=8)
@@ -731,7 +752,7 @@ def webhook_v1343(secret):
             if event=='ENTRY_SIGNAL':
                 if p: return jsonify(error='entry already exists'),409
                 token=uuid.uuid4().hex
-                c.execute('INSERT INTO confirmations_v1343(signal_id,token,payload) VALUES (%s,%s,%s::jsonb)',(sid,token,json.dumps(d)))
+                c.execute('INSERT INTO confirmations_v1343(signal_id,token,payload,position_eligible) VALUES (%s,%s,%s::jsonb,%s)',(sid,token,json.dumps(d),position_enabled()))
                 message=f"🔔 {v1343_title(d)}\nEntry: {d['entry']} | SL: {d['sl']}\nRisk mục tiêu: ${d['risk_usd']}\n{v1343_lot(d)}\nChờ xác nhận; chưa đối soát broker.\nID: {token[:12]}"
                 keyboard={'inline_keyboard':[[{'text':'ĐÃ VÀO LỆNH','callback_data':'v43:y:'+token},{'text':'BỎ QUA','callback_data':'v43:n:'+token}]]}
             elif not p:
@@ -758,6 +779,7 @@ def webhook_v1343(secret):
 
 def callback_v1343(q):
     answer='Không có quyền hoặc chức năng chưa bật.'
+    receipt=None; remove=False
     m=q.get('message') or {}; uid=str((q.get('from') or {}).get('id'))
     users={x.strip() for x in os.getenv('RISK_ADMIN_IDS','').split(',') if x.strip()}
     match=re.fullmatch(r'v43:([yn]):([a-f0-9]{32})',q.get('data',''))
@@ -770,10 +792,36 @@ def callback_v1343(q):
             elif p['status']!='PENDING': answer='Đã xử lý: '+p['status']
             elif p['ended']: answer='Đã kết thúc theo dõi.'
             else:
-                c.execute('UPDATE confirmations_v1343 SET status=%s,confirmed_by=%s,updated=now() WHERE token=%s',(state,uid,token))
-                answer='Đã xác nhận theo dõi' if action=='y' else 'Đã bỏ qua'
-        if p and (p['status']!='PENDING' or not p['ended']):
+                allowed=True
+                if action=='y' and position_enabled():
+                    if not p['position_eligible']:
+                        allowed=False; answer='Tín hiệu cũ; không tạo vị thế. Có thể bỏ qua.'
+                    else:
+                        d=p['payload']
+                        try:
+                            broker,lot,risk,k=ftmo_size(d)
+                            if lot<Decimal('0.01'): raise ValueError('min lot')
+                        except (ValueError,KeyError,TypeError,ArithmeticError,AttributeError):
+                            allowed=False; answer='Không có Lot hợp lệ; chưa ghi nhận vị thế.'
+                        if allowed:
+                            test=d['source'].upper().startswith('TEST:')
+                            pid='P'+token
+                            c.execute("""INSERT INTO positions_v13451
+                                (signal_id,position_id,symbol,broker,side,entry,sl,lot,risk_usd,multiplier,is_test,confirmed_by)
+                                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                                (p['signal_id'],pid,normalize_symbol(d['symbol']),broker,d['direction'],Decimal(str(d['entry'])),Decimal(str(d['sl'])),lot,risk,k,test,uid))
+                            receipt=(f"✅ {'TEST – ' if test else ''}ĐÃ GHI NHẬN VỊ THẾ DỰ KIẾN\nID: {pid}\n"
+                                     f"{broker} {d['direction']} | Entry: {d['entry']} | SL: {d['sl']}\n"
+                                     f"Lot: {lot:.2f} | Risk tại SL: ${risk:.2f}\n"
+                                     "Chưa đối soát MT5; chưa cộng Portfolio Risk; chưa gồm phí/trượt giá.")
+                if allowed:
+                    c.execute('UPDATE confirmations_v1343 SET status=%s,confirmed_by=%s,updated=now() WHERE token=%s',(state,uid,token))
+                    answer='Đã ghi nhận vị thế dự kiến' if receipt else ('Đã xác nhận theo dõi' if action=='y' else 'Đã bỏ qua')
+                    remove=True
+            if p and p['status']!='PENDING': remove=True
+        if remove:
             tg1343('editMessageReplyMarkup',{'chat_id':CHAT_ID,'message_id':m['message_id'],'reply_markup':{'inline_keyboard':[]}})
+        if receipt: tg1343('sendMessage',{'chat_id':CHAT_ID,'text':receipt})
     tg1343('answerCallbackQuery',{'callback_query_id':q['id'],'text':answer})
     return jsonify(ok=True)
 
