@@ -26,8 +26,8 @@ MAX_LOT = float(os.environ.get("MAX_LOT", 3.0))        # Trần volume an toàn 
 MIN_RISK_ATR = float(os.environ.get("MIN_RISK_ATR", 0.3))  # SL tối thiểu = 0.3 x ATR, gần hơn thì bỏ tín hiệu
 
 # Tỷ giá quy đổi sang USD (chỉnh bằng biến môi trường trên Render khi tỷ giá lệch nhiều)
-USDJPY = float(os.environ.get("USDJPY", 159.3))
-EURUSD = float(os.environ.get("EURUSD", 1.16))
+USDJPY = float(150.0)
+EURUSD = float(1.10)
 
 # Giá trị (USD) khi giá đi 1.00 điểm với 1 lot — đã đối chiếu với lệnh thật trên tài khoản của bạn
 CONTRACT_SIZE = {
@@ -660,17 +660,46 @@ def v1343_title(d):
     label={1:'M15 đồng pha H1',2:'H1 đồng pha H1',3:'M15 ngược pha H1'}[d['type']]
     return f"{normalize_symbol(d['symbol'])} {d['direction']} – TYPE {d['type']} – {label}"
 
+# V3.13.4.4.3: verified FTMO specifications; USD account.
+FTMO_BROKER_SPECS = {
+    'XAUUSD': ('XAUUSD',100,'USD',100), 'BTCUSD': ('BTCUSD',1,'USD',5),
+    'US100': ('US100.cash',1,'USD',1000), 'JP225': ('JP225.cash',10,'JPY',200),
+    'USDJPY': ('USDJPY',100000,'JPY',50), 'EURUSD': ('EURUSD',100000,'USD',50),
+    'USOIL': ('USOIL.cash',100,'USD',1000), 'US30': ('US30.cash',1,'USD',1000),
+    'GER40': ('GER40.cash',1,'EUR',1000), 'NEARUSD': ('NERUSD',10000,'USD',1),
+}
+
+FTMO_FIXED_FX = {'USDJPY': Decimal('150'), 'EURUSD': Decimal('1.10')}
+
+def ftmo_rate(currency, now=None):
+    return {'USD': Decimal('1'), 'JPY': Decimal('1') / FTMO_FIXED_FX['USDJPY'], 'EUR': FTMO_FIXED_FX['EURUSD']}[currency]
+
+def ftmo_size(d, now=None):
+    symbol = normalize_symbol(d['symbol'])
+    broker, size, currency, maximum = FTMO_BROKER_SPECS[symbol]
+    e, sl, budget = (Decimal(str(d[k])) for k in ('entry','sl','risk_usd'))
+    if any(not x.is_finite() or x<=0 for x in (e,sl,budget)) or d['direction'] not in ('BUY','SELL') or (e-sl)*(1 if d['direction']=='BUY' else -1)<=0:
+        raise ValueError('Invalid entry/SL/risk')
+    # Preserve existing internal safety caps, also enforce broker maximum.
+    cap = min(Decimal(str(maximum)), Decimal(str(MAX_LOT_BY_SYMBOL.get(symbol,MAX_LOT))))
+    if not cap.is_finite() or cap<=0: raise ValueError('Invalid cap')
+    k = Decimal(size)*ftmo_rate(currency,now)
+    step = Decimal('0.01')
+    unit_risk = abs(e-sl)*k
+    lot = (min(budget/unit_risk,cap)/step).to_integral_value(rounding=ROUND_DOWN)*step
+    return broker, lot, lot*unit_risk, k
+
 def v1343_lot(d):
-    # Only explicitly verified broker configuration, never legacy assumptions.
     try:
-        cfg=json.loads(os.getenv('V1343_LOT_CONFIG','{}'))[normalize_symbol(d['symbol'])]
-        k,step,cap=[Decimal(str(cfg[x])) for x in ('usd_per_point','step','max_lot')]
-        if any(not x.is_finite() or x<=0 for x in (k,step,cap)): raise ValueError()
-        dist=Decimal(str(d['risk_distance']))
-        lot=(min(Decimal(str(d['risk_usd']))/(dist*k),cap)/step).to_integral_value(rounding=ROUND_DOWN)*step
-        return f'{lot:g} lot | Risk ước tính: ${lot*dist*k:.2f}' if lot>0 else 'Không đủ lot tối thiểu'
-    except (ValueError,KeyError,TypeError,ArithmeticError):
-        return 'Chưa cấu hình thông số broker; nhập lot thủ công.'
+        broker, lot, risk, k = ftmo_size(d)
+        if lot < Decimal('0.01'): return f'FTMO MT5: {broker} | Không đủ lot tối thiểu trong ngân sách.'
+        return f'FTMO MT5: {broker}\nLot dự kiến: {lot:.2f} | Risk tại SL: ${risk:.2f}\nTỷ giá cố định USDJPY=150, EURUSD=1.10; chưa gồm phí, spread phát sinh và trượt giá.'
+    except (ValueError,KeyError,TypeError,ArithmeticError,AttributeError):
+        return 'Dữ liệu broker hoặc Entry/SL không hợp lệ; không đề xuất lot.'
+
+@app.get('/health/v13442')
+def health_v13442():
+    return jsonify(version='3.13.4.4.3',account_currency='USD',symbols=sorted(FTMO_BROKER_SPECS),fx_mode='fixed',fx={'USDJPY':150.0,'EURUSD':1.10})
 
 @app.get('/health/v1343')
 def health_v1343():
