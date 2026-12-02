@@ -14,6 +14,7 @@ from psycopg2.extras import RealDictCursor
 from datetime import datetime, timezone, timedelta
 
 app = Flask(__name__)
+RELEASE_VERSION = "4.0.0"
 
 # ==========================================
 # CẤU HÌNH
@@ -126,9 +127,9 @@ def send_telegram_message(message):
     payload = {"chat_id": CHAT_ID, "text": message, "parse_mode": "HTML"}
     try:
         response = requests.post(url, json=payload, timeout=10)
-        print(f"TELEGRAM RESPONSE: {response.text}")
+        print(f'Telegram HTTP {response.status_code}', flush=True)
     except Exception as e:
-        print(f"LỖI GỬI TELEGRAM: {e}")
+        print('Telegram transport failed', flush=True)
 
 
 def write_to_csv(time_str, symbol, action, sig_type, entry, sl, tp1, tp2, tp3, vol, status):
@@ -436,18 +437,19 @@ def install(app, send):
         if not math.isfinite(x) or x<=0: raise ValueError('Số phải hữu hạn và > 0')
         return x
     def report(c):
-        c.execute('SELECT * FROM risk_positions WHERE NOT closed ORDER BY id')
+        c.execute('SELECT r.* FROM risk_positions r WHERE NOT r.closed AND NOT EXISTS (SELECT 1 FROM positions_v13451 p WHERE p.position_id=r.id AND p.is_test) ORDER BY r.id')
         rows=c.fetchall()
         total=0; lines=['<b>V3.7 PORTFOLIO RISK</b>']
         for p in rows:
             r=max(0,(p['entry']-p['sl'])*(1 if p['side']=='BUY' else -1))*p['qty']*p['multiplier']; total+=r
             lines.append(f"{p['id']} | {p['symbol']} {p['side']} | ${r:.2f}")
-        lines += [f'Tổng: ${total:.2f} / ${limit:.2f} ({100*total/capital:.2f}% vốn tham chiếu)', '⚠️ VƯỢT NGƯỠNG' if total>limit else '⚠️ CHẠM NGƯỠNG' if total==limit else 'Dưới ngưỡng theo dữ liệu đã nhập', 'Chỉ lệnh đã xác nhận; chưa đối soát broker; chưa gồm phí/trượt giá. Không chặn tín hiệu.']
+        lines += [f'Tổng: ${total:.2f} / ${limit:.2f} ({100*total/capital:.2f}% vốn tham chiếu)', '⚠️ VƯỢT NGƯỠNG' if total>limit and not math.isclose(total,limit,rel_tol=1e-9,abs_tol=1e-8) else '⚠️ CHẠM NGƯỠNG' if math.isclose(total,limit,rel_tol=1e-9,abs_tol=1e-8) else 'Dưới ngưỡng theo dữ liệu đã nhập', 'Chỉ lệnh đã xác nhận; chưa đối soát broker; chưa gồm phí/trượt giá. Không chặn tín hiệu.']
         return '\n'.join(lines)
     @app.post('/telegram_risk')
     def telegram_risk():
         if not hmac.compare_digest(request.headers.get('X-Telegram-Bot-Api-Secret-Token',''),secret): return jsonify(error='unauthorized'),403
-        d=request.get_json() or {}
+        d=request.get_json(silent=True)
+        if not isinstance(d,dict): return jsonify(error='invalid update'),400
         if d.get('callback_query'):
             try: return callback_v1343(d['callback_query'])
             except Exception: return jsonify(error='callback processing failed'),503
@@ -456,11 +458,12 @@ def install(app, send):
         a=m.get('text','').split()
         if not a: return jsonify(ok=True)
         cmd=a[0].split('@')[0].lower()
-        if cmd not in ('/risk','/open','/sl','/reduce','/close','/riskhelp'): return jsonify(ok=True)
+        if cmd not in ('/risk','/open','/sl','/reduce','/close','/riskhelp','/positions','/position','/history'): return jsonify(ok=True)
         try:
             with db() as c:
                 c.execute('INSERT INTO risk_updates VALUES (%s) ON CONFLICT DO NOTHING RETURNING id',(d['update_id'],))
                 if not c.fetchone(): return jsonify(ok=True)
+                c.execute('SELECT pg_advisory_xact_lock(371343)')
                 c.execute('SELECT pg_advisory_xact_lock(37001)')
                 if cmd=='/open':
                     if len(a) not in (7,8): raise ValueError('/open ID SYMBOL BUY|SELL ENTRY SL LOT [USD_PER_POINT_PER_LOT]')
@@ -476,13 +479,18 @@ def install(app, send):
                     if cmd=='/sl': c.execute('UPDATE risk_positions SET sl=%s WHERE id=%s',(num(a[2]),a[1]))
                     elif cmd=='/reduce':
                         q=num(a[2]);
+                        if p['symbol'] in FTMO_BROKER_SPECS and (Decimal(str(q)) < Decimal('0.01') or Decimal(str(q)) % Decimal('0.01')): raise ValueError('Lot phải >= 0.01 và đúng bước 0.01')
                         if q>=p['qty']: raise ValueError('Nhập LOT còn lại nhỏ hơn LOT hiện tại; dùng /close nếu hết')
                         c.execute('UPDATE risk_positions SET qty=%s WHERE id=%s',(q,a[1]))
                     else: c.execute('UPDATE risk_positions SET closed=true WHERE id=%s',(a[1],))
-                msg=report(c) if cmd!='/riskhelp' else '/open ID SYMBOL BUY|SELL ENTRY SL LOT [USD_PER_POINT_PER_LOT]\n/sl ID SL_MOI\n/reduce ID LOT_CON_LAI\n/close ID\n/risk'
-            send(msg)
+                    c.execute('SELECT * FROM risk_positions WHERE id=%s',(a[1],)); new=c.fetchone()
+                    lifecycle_record(c,p,new,cmd,str(m['from']['id']),d['update_id'])
+                msg=lifecycle_read(c,cmd,a) if cmd in ('/positions','/position','/history') else report(c) if cmd!='/riskhelp' else '/open ID SYMBOL BUY|SELL ENTRY SL LOT [USD_PER_POINT_PER_LOT]\n/sl ID SL_MOI\n/reduce ID LOT_CON_LAI\n/close ID\n/risk\n/positions\n/position ID\n/history ID'
+            for part in msg.split('\n---PAGE---\n'): send(part)
         except (ValueError, psycopg2.errors.UniqueViolation) as e:
             send('Không cập nhật: '+('ID đã tồn tại' if isinstance(e,psycopg2.errors.UniqueViolation) else str(e).replace('<','&lt;').replace('>','&gt;')))
+        except Exception:
+            return jsonify(error='risk processing failed'),503
         return jsonify(ok=True)
     return report
 
@@ -568,7 +576,7 @@ def webhook_v382(secret):
                 c.execute('SELECT payload,status FROM signals_v382 WHERE signal_id=%s',(d['signal_id'],)); old=c.fetchone()
                 if old['payload']!=d: return jsonify(error='signal conflict'),409
                 return jsonify(status='duplicate',delivery=old['status'])
-            c.execute("SELECT COALESCE(SUM(GREATEST(0,(entry-sl)*CASE WHEN side='BUY' THEN 1 ELSE -1 END)*qty*multiplier),0) AS total FROM risk_positions WHERE NOT closed")
+            c.execute("SELECT COALESCE(SUM(GREATEST(0,(entry-sl)*CASE WHEN side='BUY' THEN 1 ELSE -1 END)*qty*multiplier),0) AS total FROM risk_positions r WHERE NOT closed AND NOT EXISTS (SELECT 1 FROM positions_v13451 p WHERE p.position_id=r.id AND p.is_test)")
             total=float(c.fetchone()['total']); projected=total+risk
             warning='VUOT NGUONG' if projected>limit else 'CHAM NGUONG' if math.isclose(projected,limit) else 'DUOI NGUONG'
             message='\n'.join([f"V3.8.2 | {d['symbol']} {d['direction']}", 'SIMULATED ENTRY - CHO XAC NHAN',f"H4: {d['h4_trend']} | H1: {d['h1_trend']}",f"Signals: {', '.join(d['signals'])}",f"Profile: {d.get('profile')} | PB: {d.get('pullback_number')} | Base: {d.get('baseline_number')}",f"Entry: {d['entry']} | SL: {d['sl']}",f"Target: {d['target']} ({d['target_r']}R)",f"Lot de xuat: {lot:g} | Risk: ${risk:.2f} (budget ${RISK_USD:g})",f"USD/point/lot: {k:.8g}",f"Risk hien tai: ${total:.2f} | Du kien: ${projected:.2f}/${limit:g} | {warning}", 'Lot=0: khong du khoi luong toi thieu' if lot==0 else 'Kiem tra lot va he so broker truoc khi xac nhan', 'Chua doi soat broker; chua gom phi/truot gia. Khong chan tin hieu.',d['signal_id']])
@@ -690,7 +698,7 @@ def portfolio_add_confirmed(c, pid, d, lot, k, test):
     c.execute('SELECT pg_advisory_xact_lock(37001)')
     c.execute("INSERT INTO risk_positions (id,symbol,side,entry,sl,qty,multiplier,initial_sl,closed) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false)",
               (pid,normalize_symbol(d['symbol']),d['direction'],float(d['entry']),float(d['sl']),float(lot),float(k),float(d['sl'])))
-    c.execute("SELECT COALESCE(SUM(GREATEST(0,(entry-sl)*CASE WHEN side='BUY' THEN 1 ELSE -1 END)*qty*multiplier),0) AS total FROM risk_positions WHERE NOT closed")
+    c.execute("SELECT COALESCE(SUM(GREATEST(0,(entry-sl)*CASE WHEN side='BUY' THEN 1 ELSE -1 END)*qty*multiplier),0) AS total FROM risk_positions r WHERE NOT closed AND NOT EXISTS (SELECT 1 FROM positions_v13451 p WHERE p.position_id=r.id AND p.is_test)")
     total=float(c.fetchone()['total'])
     limit=float(os.getenv('PORTFOLIO_RISK_LIMIT','300'))
     if not math.isfinite(limit) or limit<=0: raise ValueError('Invalid portfolio limit')
@@ -783,13 +791,21 @@ def webhook_v1343(secret):
                 message=f"🔔 {v1343_title(d)}\nEntry: {d['entry']} | SL: {d['sl']}\nRisk mục tiêu: ${d['risk_usd']}\n{v1343_lot(d)}\nChờ xác nhận; chưa đối soát broker.\nID: {token[:12]}"
                 keyboard={'inline_keyboard':[[{'text':'ĐÃ VÀO LỆNH','callback_data':'v43:y:'+token},{'text':'BỎ QUA','callback_data':'v43:n:'+token}]]}
             elif not p:
-                return jsonify(error='unknown signal_id'),409
+                c.execute('INSERT INTO events_v1343(event_id,payload,delivery) VALUES (%s,%s::jsonb,%s)',(eid,json.dumps(d),'ignored_unknown_entry'))
+                return jsonify(status='ignored_unknown_entry',delivery='ignored_unknown_entry',event_id=eid)
             else:
                 if any(p['payload'][k]!=d[k] for k in ('entry','sl','risk_usd','risk_distance','symbol','direction','type')): return jsonify(error='entry mismatch'),409
-                if p['ended']: return jsonify(error='tracking ended'),409
+                if p['ended']:
+                    c.execute('INSERT INTO events_v1343(event_id,payload,delivery) VALUES (%s,%s::jsonb,%s)',(eid,json.dumps(d),'suppressed'))
+                    return jsonify(status='accepted',delivery='suppressed',event_id=eid)
                 if event.startswith('TRACKING_ENDED'):
                     c.execute('UPDATE confirmations_v1343 SET ended=true,updated=now() WHERE signal_id=%s',(sid,))
                 if p['status']=='CONFIRMED':
+                    c.execute('SELECT r.closed FROM positions_v13451 p JOIN risk_positions r ON r.id=p.position_id WHERE p.signal_id=%s',(sid,))
+                    linked=c.fetchone()
+                    if linked and linked['closed']:
+                        c.execute('INSERT INTO events_v1343(event_id,payload,delivery) VALUES (%s,%s::jsonb,%s)',(eid,json.dumps(d),'suppressed'))
+                        return jsonify(status='accepted',delivery='suppressed',event_id=eid)
                     rr=(d['current_price']-d['entry'])*(1 if d['direction']=='BUY' else -1)/d['risk_distance']
                     message=f"⚠️ {v1343_title(d)}\n{event} #{d['warning_number']} | Score {d['score']}/100\nGiá: {d['current_price']} | R dự kiến: {rr:+.2f}\nH1: {d['h1_age']} nến\nKhông tự đóng lệnh."
                     if event.startswith('TRACKING_ENDED'): message+='\nĐã kết thúc theo dõi Pine, không đồng nghĩa đóng lệnh.'
@@ -847,13 +863,110 @@ def callback_v1343(q):
                     c.execute('UPDATE confirmations_v1343 SET status=%s,confirmed_by=%s,updated=now() WHERE token=%s',(state,uid,token))
                     answer='Đã ghi nhận vị thế dự kiến' if receipt else ('Đã xác nhận theo dõi' if action=='y' else 'Đã bỏ qua')
                     remove=True
-            if p and p['status']!='PENDING': remove=True
-        if remove:
-            tg1343('editMessageReplyMarkup',{'chat_id':CHAT_ID,'message_id':m['message_id'],'reply_markup':{'inline_keyboard':[]}})
+            if p and (p['status']!='PENDING' or p['ended']): remove=True
+        if remove and isinstance(m.get('message_id'),int):
+            lifecycle_remove_keyboard(m['message_id'])
         if receipt: tg1343('sendMessage',{'chat_id':CHAT_ID,'text':receipt})
     tg1343('answerCallbackQuery',{'callback_query_id':q['id'],'text':answer})
     return jsonify(ok=True)
 
+
+
+# V3.13.4.5.2.2: immutable confirmation snapshot + canonical risk ledger.
+with db() as c:
+    c.execute("""CREATE TABLE IF NOT EXISTS position_lifecycle_events (
+        event_id bigint PRIMARY KEY, position_id text NOT NULL REFERENCES risk_positions(id),
+        action text NOT NULL, old_sl double precision NOT NULL, new_sl double precision NOT NULL,
+        old_lot double precision NOT NULL, new_lot double precision NOT NULL,
+        old_risk double precision NOT NULL, new_risk double precision NOT NULL,
+        changed_by text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())""")
+    c.execute("CREATE INDEX IF NOT EXISTS lifecycle_position_idx ON position_lifecycle_events(position_id,created_at)")
+    c.execute("""CREATE TABLE IF NOT EXISTS keyboard_cleanup_v134522 (
+        message_id bigint PRIMARY KEY, attempts integer NOT NULL DEFAULT 0,
+        updated timestamptz NOT NULL DEFAULT now())""")
+
+def lifecycle_risk(p):
+    return 0.0 if p['closed'] or p.get('is_test') is True else max(0,(p['entry']-p['sl'])*(1 if p['side']=='BUY' else -1))*p['qty']*p['multiplier']
+
+def lifecycle_record(c,old,new,cmd,uid,update_id):
+    c.execute("""INSERT INTO position_lifecycle_events(event_id,position_id,action,old_sl,new_sl,old_lot,new_lot,old_risk,new_risk,changed_by)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(update_id,old['id'],{'/sl':'SL_UPDATE','/reduce':'REDUCE','/close':'CLOSE'}[cmd],old['sl'],new['sl'],old['qty'],0 if new['closed'] else new['qty'],lifecycle_risk(old),lifecycle_risk(new),uid))
+
+def lifecycle_status(p):
+    return 'CLOSED' if p['closed'] else 'PARTIALLY_CLOSED' if p.get('partial') else 'OPEN'
+
+LIFECYCLE_SELECT="""SELECT r.*,p.lot AS initial_lot, p.is_test,
+    EXISTS(SELECT 1 FROM position_lifecycle_events e WHERE e.position_id=r.id AND e.action='REDUCE') OR COALESCE(r.qty<p.lot,false) AS partial
+    FROM risk_positions r LEFT JOIN positions_v13451 p ON p.position_id=r.id"""
+
+def lifecycle_read(c,cmd,a):
+    if len(a)!=(1 if cmd=='/positions' else 2): raise ValueError('Sai cú pháp')
+    if cmd=='/history':
+        c.execute('SELECT * FROM position_lifecycle_events WHERE position_id=%s ORDER BY created_at DESC,event_id DESC LIMIT 20',(a[1],))
+        rows=c.fetchall()
+        return 'Lịch sử (20 thay đổi gần nhất, từ V3.13.4.5.2.2):\n'+('\n'.join(f"{r['created_at'].astimezone(TZ):%d/%m %H:%M} {r['action']} | SL {r['old_sl']:g} → {r['new_sl']:g} | Lot {r['old_lot']:g} → {r['new_lot']:g} | Risk ${r['old_risk']:.2f} → ${r['new_risk']:.2f}" for r in rows) or 'Chưa có lịch sử.')
+    c.execute(LIFECYCLE_SELECT+(' WHERE NOT r.closed ORDER BY r.id' if cmd=='/positions' else ' WHERE r.id=%s'),() if cmd=='/positions' else (a[1],))
+    rows=c.fetchall(); lines=[]
+    for p in rows:
+        lines.append(html.escape(f"{p['id']} | {p['symbol']} {p['side']} | {lifecycle_status(p)}\nEntry {p['entry']:g} | SL {p['sl']:g} | Lot {0 if p['closed'] else p['qty']:g} | Risk ${lifecycle_risk(p):.2f}"))
+    if not lines: return 'Không có vị thế tương ứng.'
+    pages=[]; page='V3.13.4.5.2.2 – Vị thế đã nhập, chưa đối soát MT5\n'
+    for line in lines:
+        if len(page)+len(line)>3500: pages.append(page); page=''
+        page+=line+'\n'
+    pages.append(page)
+    return '\n---PAGE---\n'.join(pages)
+
+def cleanup_keyboard_api(mid):
+    try:
+        r=requests.post(f'https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageReplyMarkup',json={'chat_id':CHAT_ID,'message_id':mid,'reply_markup':{'inline_keyboard':[]}},timeout=8)
+        body=r.json()
+        return (r.ok and body.get('ok') is True) or (r.status_code==400 and 'message is not modified' in str(body.get('description','')).lower())
+    except Exception:
+        return False
+
+def lifecycle_remove_keyboard(mid):
+    # Record retry intent before calling Telegram; retry on subsequent authorized callbacks.
+    try:
+        with db() as c:
+            c.execute('INSERT INTO keyboard_cleanup_v134522(message_id) VALUES (%s) ON CONFLICT DO NOTHING',(mid,))
+            c.execute('SELECT message_id FROM keyboard_cleanup_v134522 ORDER BY updated LIMIT 5')
+            ids=[r['message_id'] for r in c.fetchall()]
+        for item in ids:
+            ok=cleanup_keyboard_api(item)
+            with db() as c:
+                if ok: c.execute('DELETE FROM keyboard_cleanup_v134522 WHERE message_id=%s',(item,))
+                else: c.execute('UPDATE keyboard_cleanup_v134522 SET attempts=attempts+1,updated=now() WHERE message_id=%s',(item,))
+    except Exception:
+        print('V134522 keyboard cleanup failed',flush=True)
+
+@app.get('/health/v134522')
+def health_v134522():
+    try:
+        with db() as c:
+            c.execute(LIFECYCLE_SELECT); rows=c.fetchall()
+            counts={'open':0,'partial':0,'closed':0}
+            for p in rows: counts[{'OPEN':'open','PARTIALLY_CLOSED':'partial','CLOSED':'closed'}[lifecycle_status(p)]]+=1
+            total=sum(lifecycle_risk(p) for p in rows)
+            c.execute('SELECT count(*) AS n FROM positions_v13451 p LEFT JOIN risk_positions r ON r.id=p.position_id WHERE NOT p.is_test AND r.id IS NULL'); unlinked=c.fetchone()['n']
+            c.execute("SELECT count(*) AS n FROM events_v1343 WHERE delivery='ignored_unknown_entry'"); ignored=c.fetchone()['n']
+            c.execute('SELECT count(*) AS n FROM keyboard_cleanup_v134522'); pending=c.fetchone()['n']
+        limit=float(os.getenv('PORTFOLIO_RISK_LIMIT','300'))
+        return jsonify(version='3.13.4.5.2.2',enabled=portfolio_enabled(),database='connected',positions=counts,portfolio={'risk_usd':round(total,2),'limit_usd':limit,'status':'AT_LIMIT' if math.isclose(total,limit,rel_tol=1e-9,abs_tol=1e-8) else 'ABOVE_LIMIT' if total>limit else 'BELOW_LIMIT'},integrity={'linked_test':sum(p['is_test'] is True for p in rows),'unlinked_live':unlinked},ignored_unknown_entry=ignored,keyboard_cleanup_pending=pending)
+    except Exception:
+        return jsonify(version='3.13.4.5.2.2',database='unavailable'),503
+
+@app.get('/health/v4')
+def health_v4():
+    response=health_v134522()
+    if isinstance(response,tuple):
+        return jsonify(version=RELEASE_VERSION,database='unavailable'),503
+    data=response.get_json()
+    data['version']=RELEASE_VERSION
+    data['signal_enabled']=v1343_enabled()
+    data['position_enabled']=position_enabled()
+    data['integrity_ok']=not any(data['integrity'].values())
+    return jsonify(data)
 
 if __name__ == '__main__':
     # Render cần đọc PORT từ biến môi trường
