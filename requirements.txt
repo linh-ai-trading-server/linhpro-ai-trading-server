@@ -1,6 +1,4 @@
-Flask
-requests
-google-genai
-gunicorn
-pytz
-psycopg2-binary
+Flask>=3,<4
+requests>=2.32,<3
+gunicorn>=22,<24
+psycopg2-binary>=2.9,<3
